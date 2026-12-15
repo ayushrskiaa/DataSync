@@ -1,103 +1,48 @@
 import './config/env';
-import express, { Application } from 'express';
-import cors from 'cors';
-import { createServer } from 'http';
+import { createServer, type Server as HttpServer } from 'node:http';
+import { createApp } from './app';
 import { Server as SocketServer } from 'socket.io';
 import { logger } from './utils/logger';
 import { DatabaseManager } from './database/DatabaseManager';
 import { RedisClient } from './services/RedisClient';
 import { SyncOrchestrator } from './sync/SyncOrchestrator';
-import syncRoutes from './routes/sync.routes';
-import tableRoutes from './routes/table.routes';
-import authRoutes from './routes/auth.routes';
 import { setupWebSocket } from './websocket/socketHandler';
-import { errorHandler } from './middleware/errorHandler';
 
 const PORT = process.env.PORT || 3001;
 
-class App {
-  private app: Application;
-  private httpServer;
-  private io: SocketServer;
-  private dbManager: DatabaseManager;
-  private redisClient: RedisClient;
-  private syncOrchestrator: SyncOrchestrator;
+class DataSyncServer {
+  private readonly dbManager = DatabaseManager.getInstance();
+  private readonly redisClient = RedisClient.getInstance();
+  private readonly httpServer: HttpServer;
+  private readonly io: SocketServer;
+  private readonly syncOrchestrator: SyncOrchestrator;
 
   constructor() {
-    this.app = express();
-    this.httpServer = createServer(this.app);
-    this.io = new SocketServer(this.httpServer, {
+    this.io = new SocketServer({
       cors: {
         origin: process.env.FRONTEND_URL || 'http://localhost:3000',
         methods: ['GET', 'POST']
       }
     });
-
-    this.dbManager = DatabaseManager.getInstance();
-    this.redisClient = RedisClient.getInstance();
     this.syncOrchestrator = new SyncOrchestrator(this.dbManager, this.redisClient, this.io);
-  }
-
-  private setupMiddleware(): void {
-    this.app.use(cors());
-    this.app.use(express.json());
-    this.app.use(express.urlencoded({ extended: true }));
-
-    // Request logging
-    this.app.use((req, _res, next) => {
-      logger.info(`${req.method} ${req.path}`, {
-        ip: req.ip,
-        userAgent: req.get('user-agent')
-      });
-      next();
-    });
-  }
-
-  private setupRoutes(): void {
-    this.app.get('/health', (_req, res) => {
-      res.json({
-        status: 'healthy',
-        timestamp: new Date().toISOString(),
-        uptime: process.uptime(),
-        database: this.dbManager.isConnected() ? 'connected' : 'disconnected',
-        redis: this.redisClient.isConnected() ? 'connected' : 'disconnected'
-      });
-    });
-
-    // API routes
-    this.app.use('/api/sync', syncRoutes(this.syncOrchestrator));
-    this.app.use('/api/tables', tableRoutes(this.dbManager));
-    this.app.use('/api/auth', authRoutes);
-
-    // Error handling
-    this.app.use(errorHandler);
-  }
-
-  private setupWebSocketHandlers(): void {
-    setupWebSocket(this.io, this.syncOrchestrator);
+    this.httpServer = createServer(createApp(this.dbManager, this.redisClient, this.syncOrchestrator));
+    this.io.attach(this.httpServer);
   }
 
   async initialize(): Promise<void> {
     try {
       logger.info('Initializing application...');
 
-      // Connect to database
       await this.dbManager.connect();
       logger.info('Database connected');
 
-      // Connect to Redis
       await this.redisClient.connect();
       logger.info('Redis connected');
 
-      // Setup middleware and routes
-      this.setupMiddleware();
-      this.setupRoutes();
-      this.setupWebSocketHandlers();
+      setupWebSocket(this.io, this.syncOrchestrator);
 
-      // Start sync orchestrator
       await this.syncOrchestrator.initialize();
       logger.info('Sync orchestrator initialized');
-
     } catch (error) {
       logger.error('Failed to initialize application', error);
       throw error;
@@ -143,8 +88,8 @@ class App {
 }
 
 // Start application
-const app = new App();
-app.start().catch((error) => {
+const server = new DataSyncServer();
+server.start().catch((error) => {
   console.error('❌ FATAL ERROR - Application failed to start');
   console.error('Error message:', error.message);
   console.error('Stack trace:', error.stack);
