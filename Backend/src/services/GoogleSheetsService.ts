@@ -69,11 +69,6 @@ export class GoogleSheetsService {
     return tokens;
   }
 
-  // Set credentials
-  setCredentials(tokens: any): void {
-    this.auth.setCredentials(tokens);
-  }
-
   // Get spreadsheet metadata
   async getSpreadsheetInfo(spreadsheetId: string): Promise<any> {
     try {

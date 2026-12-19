@@ -54,13 +54,6 @@ export class RedisClient {
     return this.connected;
   }
 
-  getClient(): RedisClientType {
-    if (!this.client) {
-      throw new Error('Redis not connected');
-    }
-    return this.client;
-  }
-
   // Acquire distributed lock
   async acquireLock(key: string, ttlSeconds: number = 30): Promise<boolean> {
     try {
@@ -110,44 +103,6 @@ export class RedisClient {
     } catch (error) {
       logger.error(`Failed to get cache for ${key}`, error);
       return null;
-    }
-  }
-
-  // Delete cache
-  async deleteCache(key: string): Promise<void> {
-    try {
-      await this.client!.del(`cache:${key}`);
-    } catch (error) {
-      logger.error(`Failed to delete cache for ${key}`, error);
-    }
-  }
-
-  // Publish message to channel
-  async publish(channel: string, message: any): Promise<void> {
-    try {
-      const serialized = JSON.stringify(message);
-      await this.client!.publish(channel, serialized);
-    } catch (error) {
-      logger.error(`Failed to publish to channel ${channel}`, error);
-    }
-  }
-
-  // Subscribe to channel
-  async subscribe(channel: string, callback: (message: any) => void): Promise<void> {
-    try {
-      const subscriber = this.client!.duplicate();
-      await subscriber.connect();
-
-      await subscriber.subscribe(channel, (message) => {
-        try {
-          const parsed = JSON.parse(message);
-          callback(parsed);
-        } catch (error) {
-          logger.error(`Failed to parse message from channel ${channel}`, error);
-        }
-      });
-    } catch (error) {
-      logger.error(`Failed to subscribe to channel ${channel}`, error);
     }
   }
 }

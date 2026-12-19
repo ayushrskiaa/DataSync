@@ -1,4 +1,4 @@
-import { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { logger } from '../utils/logger';
 
 export const errorHandler = (
@@ -23,8 +23,10 @@ export const errorHandler = (
   });
 };
 
-export const asyncHandler = (fn: Function) => {
-  return (req: Request, res: Response, next: NextFunction) => {
-    Promise.resolve(fn(req, res, next)).catch(next);
+type AsyncRoute = (req: Request, res: Response, next: NextFunction) => Promise<unknown>;
+
+export const asyncHandler = (route: AsyncRoute): RequestHandler => {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    void route(req, res, next).catch(next);
   };
 };
