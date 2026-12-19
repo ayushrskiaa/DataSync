@@ -7,15 +7,20 @@ import { SyncConfig, SyncState } from '../types';
 import { MySQLToSheetsWorker } from './MySQLToSheetsWorker';
 import { SheetsToMySQLWorker } from './SheetsToMySQLWorker';
 import { ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import { initializeCheckpoints, inTransaction, saveCheckpoint } from './SyncCheckpointStore';
 
-const EXCLUDED_COLUMNS = new Set(['created_at', 'updated_at']);
+interface ActiveSync {
+  timer: NodeJS.Timeout;
+  run: () => Promise<void>;
+  drain: () => Promise<void>;
+}
 
 export class SyncOrchestrator {
   private dbManager: DatabaseManager;
   private redisClient: RedisClient;
   private googleSheets: GoogleSheetsService;
   private io: SocketServer;
-  private activeWorkers: Map<string, { mysqlWorker: MySQLToSheetsWorker; sheetsWorker: SheetsToMySQLWorker }> = new Map();
+  private activeWorkers = new Map<string, ActiveSync>();
   private running: boolean = false;
 
   constructor(dbManager: DatabaseManager, redisClient: RedisClient, io: SocketServer) {
@@ -34,6 +39,7 @@ export class SyncOrchestrator {
       logger.info('Initializing Sync Orchestrator...');
       
       // Load all active sync configurations
+      await initializeCheckpoints(this.dbManager);
       const activeSyncs = await this.getActiveSyncs();
       
       for (const sync of activeSyncs) {
@@ -55,8 +61,8 @@ export class SyncOrchestrator {
     }
     // Stop all workers
     for (const [sheetId, workers] of this.activeWorkers.entries()) {
-      workers.mysqlWorker.stop();
-      workers.sheetsWorker.stop();
+      clearInterval(workers.timer);
+      await workers.drain();
       logger.info(`Stopped workers for sheet: ${sheetId}`);
     }
     
@@ -105,12 +111,19 @@ export class SyncOrchestrator {
       }
 
       // Create sync state in database
-      const pool = this.dbManager.getPool();
-      await pool.query(
-        `INSERT INTO _sync_state (sheet_id, sheet_name, table_name, conflict_resolution, status)
-         VALUES (?, ?, ?, ?, 'active')`,
-        [config.sheetId, canonicalSheetName, config.tableName, config.conflictResolution]
-      );
+      const connection = await this.dbManager.getConnection();
+      try {
+        await inTransaction(connection, async () => {
+          const [result] = await connection.query<ResultSetHeader>(
+            `INSERT INTO _sync_state (sheet_id, sheet_name, table_name, conflict_resolution, status)
+             VALUES (?, ?, ?, ?, 'active')`,
+            [config.sheetId, canonicalSheetName, config.tableName, config.conflictResolution]
+          );
+          await saveCheckpoint(connection, result.insertId, 'sheets', [], null);
+        });
+      } finally {
+        connection.release();
+      }
 
       // Create change tracking triggers (optional - fails on free tier DBs)
       try {
@@ -131,9 +144,6 @@ export class SyncOrchestrator {
         throw new Error('Failed to create sync state');
       }
 
-      // Initial sync: Copy sheet data to MySQL (reverse direction for new tables)
-      await this.performInitialSync(syncState, true);
-
       // Start sync workers
       await this.startSyncWorkers(syncState);
 
@@ -145,90 +155,6 @@ export class SyncOrchestrator {
       return syncState;
     } catch (error) {
       logger.error('Failed to configure sync', error);
-      throw error;
-    }
-  }
-
-  private async performInitialSync(syncState: SyncState, fromSheet: boolean = false): Promise<void> {
-    logger.info(`Performing initial sync for ${syncState.sheetId}`);
-
-    try {
-      if (fromSheet) {
-        // New flow: Copy from Sheet to MySQL (for newly created tables)
-        const range = GoogleSheetsService.buildRange(syncState.sheetName, 'A:ZZ');
-        const sheetData = await this.googleSheets.readSheet(syncState.sheetId, range);
-        
-        if (!sheetData || !sheetData.values || sheetData.values.length < 2) {
-          logger.info('Sheet has no data rows to sync');
-          return;
-        }
-
-        const headers = sheetData.values[0];
-        const dataRows = sheetData.values.slice(1);
-
-        // Get table schema to validate columns
-        const schema = await this.dbManager.getTableSchema(syncState.tableName);
-        const tableColumns = new Set(schema.columns.map(c => c.name.toLowerCase()));
-
-        let syncedCount = 0;
-        for (const row of dataRows) {
-          // Skip empty rows
-          if (row.every((cell: any) => !cell || cell.toString().trim() === '')) {
-            continue;
-          }
-
-          // Build row data
-          const rowData: Record<string, any> = {};
-          for (let i = 0; i < headers.length && i < row.length; i++) {
-            const columnName = headers[i]?.toString().replace(/[^a-zA-Z0-9_]/g, '_');
-            if (columnName && tableColumns.has(columnName.toLowerCase()) && columnName.toLowerCase() !== 'id') {
-              rowData[columnName] = row[i] || null;
-            }
-          }
-
-          // Insert row if we have data
-          if (Object.keys(rowData).length > 0) {
-            try {
-              await this.dbManager.insertRow(syncState.tableName, rowData);
-              syncedCount++;
-            } catch (error) {
-              logger.warn(`Failed to insert row during initial sync:`, error);
-            }
-          }
-        }
-
-        logger.info(`Initial sync complete: ${syncedCount} rows synced from Google Sheet to MySQL`);
-      } else {
-        // Original flow: Copy from MySQL to Sheet (for existing tables)
-        const schema = await this.dbManager.getTableSchema(syncState.tableName);
-        const data = await this.dbManager.getTableData(syncState.tableName);
-        const primaryKey = schema.primaryKey[0] || 'id';
-
-        const headers = schema.columns
-          .filter(col => !EXCLUDED_COLUMNS.has(col.name) || col.name === primaryKey)
-          .map(col => col.name);
-
-        // Format data
-        const formattedData = this.googleSheets.formatDataForSheets(data, headers);
-
-        // Clear existing data in sheet
-        await this.googleSheets.clearRange(
-          syncState.sheetId,
-          GoogleSheetsService.buildRange(syncState.sheetName, 'A:ZZ')
-        );
-
-        // Write headers and data
-        const values = [headers, ...formattedData];
-        await this.googleSheets.writeSheet(
-          syncState.sheetId,
-          GoogleSheetsService.buildRange(syncState.sheetName, 'A1'),
-          values
-        );
-
-        logger.info(`Initial sync complete: ${data.length} rows synced to Google Sheets`);
-      }
-    } catch (error) {
-      logger.error('Initial sync failed', error);
       throw error;
     }
   }
@@ -264,11 +190,20 @@ export class SyncOrchestrator {
         this.io
       );
 
-      // Start workers
-      mysqlWorker.start();
-      sheetsWorker.start();
-
-      this.activeWorkers.set(syncState.sheetId, { mysqlWorker, sheetsWorker });
+      let inFlight: Promise<void> | undefined;
+      const run = () => {
+        if (!inFlight) {
+          inFlight = this.runWorkers(syncState, sheetsWorker, mysqlWorker)
+            .finally(() => { inFlight = undefined; });
+        }
+        return inFlight;
+      };
+      const timer = setInterval(() => {
+        void run().catch(error => logger.error(`Sync failed for sheet ${syncState.sheetId}`, error));
+      }, Number(process.env.SYNC_INTERVAL_MS || '2000'));
+      this.activeWorkers.set(syncState.sheetId, {
+        timer, run, drain: async () => { await inFlight?.catch(() => undefined); }
+      });
       
       logger.info(`Started sync workers for sheet: ${syncState.sheetId}`);
     } catch (error) {
@@ -280,9 +215,9 @@ export class SyncOrchestrator {
   async pauseSync(sheetId: string): Promise<void> {
     const workers = this.activeWorkers.get(sheetId);
     if (workers) {
-      workers.mysqlWorker.stop();
-      workers.sheetsWorker.stop();
+      clearInterval(workers.timer);
       this.activeWorkers.delete(sheetId);
+      await workers.drain();
     }
 
     await this.dbManager.getPool().query(
@@ -315,9 +250,9 @@ export class SyncOrchestrator {
     // Stop workers
     const workers = this.activeWorkers.get(sheetId);
     if (workers) {
-      workers.mysqlWorker.stop();
-      workers.sheetsWorker.stop();
+      clearInterval(workers.timer);
       this.activeWorkers.delete(sheetId);
+      await workers.drain();
     }
 
     // Get sync state to drop triggers
@@ -445,6 +380,25 @@ export class SyncOrchestrator {
     }
   }
 
+  private async runWorkers(state: SyncState, inbound: SheetsToMySQLWorker, outbound: MySQLToSheetsWorker): Promise<void> {
+    try {
+      await inbound.syncNow();
+      await outbound.syncNow();
+      await this.dbManager.getPool().query(
+        "UPDATE _sync_state SET error_message = NULL WHERE id = ? AND status = 'active' AND error_message IS NOT NULL",
+        [state.id]
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await this.dbManager.getPool().query(
+        "UPDATE _sync_state SET error_message = ? WHERE id = ? AND status = 'active'",
+        [message, state.id]
+      );
+      this.io.to(`sync_${state.sheetId}`).emit('sync_error', { error: message });
+      throw error;
+    }
+  }
+
   async triggerManualSync(sheetId: string): Promise<void> {
     const workers = this.activeWorkers.get(sheetId);
     if (!workers) {
@@ -452,10 +406,7 @@ export class SyncOrchestrator {
     }
 
     // Trigger both directions
-    await Promise.all([
-      workers.mysqlWorker.syncNow(),
-      workers.sheetsWorker.syncNow()
-    ]);
+    await workers.run();
 
     logger.info(`Manual sync triggered for sheet: ${sheetId}`);
   }

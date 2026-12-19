@@ -169,7 +169,8 @@ export class GoogleSheetsService {
   // Update specific cells
   async updateCells(
     spreadsheetId: string,
-    updates: Array<{ range: string; values: any[][] }>
+    updates: Array<{ range: string; values: any[][] }>,
+    valueInputOption: "RAW" | "USER_ENTERED" = "USER_ENTERED"
   ): Promise<void> {
     try {
       const data = updates.map(update => ({
@@ -180,7 +181,7 @@ export class GoogleSheetsService {
       await this.sheets.spreadsheets.values.batchUpdate({
         spreadsheetId,
         requestBody: {
-          valueInputOption: 'USER_ENTERED',
+          valueInputOption,
           data
         }
       });
@@ -215,12 +216,12 @@ export class GoogleSheetsService {
   }
 
   // Append rows
-  async appendRows(spreadsheetId: string, sheetName: string, values: any[][]): Promise<void> {
+  async appendRows(spreadsheetId: string, sheetName: string, values: any[][], valueInputOption: "RAW" | "USER_ENTERED" = "USER_ENTERED"): Promise<void> {
     try {
       await this.sheets.spreadsheets.values.append({
         spreadsheetId,
-        range: GoogleSheetsService.buildRange(sheetName, 'A:A'),
-        valueInputOption: 'USER_ENTERED',
+        range: GoogleSheetsService.buildRange(sheetName, 'A:ZZ'),
+        valueInputOption,
         insertDataOption: 'INSERT_ROWS',
         requestBody: {
           values

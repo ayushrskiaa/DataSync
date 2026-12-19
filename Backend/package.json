@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "test": "jest --coverage",
+    "verify:recovery": "npm run build && node scripts/verify-sync-recovery.cjs",
     "lint": "eslint . --ext .ts",
     "docker:up": "docker-compose up -d",
     "docker:down": "docker-compose down"

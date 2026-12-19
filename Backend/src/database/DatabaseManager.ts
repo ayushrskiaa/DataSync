@@ -125,8 +125,8 @@ export class DatabaseManager {
   }
 
   // Get table schema with column definitions
-  async getTableSchema(tableName: string): Promise<TableSchema> {
-    const [columns] = await this.pool!.query<RowDataPacket[]>(
+  async getTableSchema(tableName: string, database: Pool | PoolConnection = this.getPool()): Promise<TableSchema> {
+    const [columns] = await database.query<RowDataPacket[]>(
       `SELECT 
         COLUMN_NAME as name,
         DATA_TYPE as type,
@@ -135,9 +135,9 @@ export class DatabaseManager {
         COLUMN_KEY as \`key\`,
         EXTRA as extra
        FROM information_schema.COLUMNS
-       WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
        ORDER BY ORDINAL_POSITION`,
-      [process.env.DB_NAME, tableName]
+      [tableName]
     );
 
     const columnDefs: ColumnDefinition[] = columns.map(col => ({
@@ -162,23 +162,23 @@ export class DatabaseManager {
   }
 
   // Get all data from a table
-  async getTableData(tableName: string, limit?: number): Promise<any[]> {
+  async getTableData(tableName: string, limit?: number, database: Pool | PoolConnection = this.getPool()): Promise<any[]> {
     const sql = limit 
       ? `SELECT * FROM ${mysql.escapeId(tableName)} LIMIT ?`
       : `SELECT * FROM ${mysql.escapeId(tableName)}`;
     
     const params = limit ? [limit] : [];
-    const [rows] = await this.pool!.query<RowDataPacket[]>(sql, params);
+    const [rows] = await database.query<RowDataPacket[]>(sql, params);
     return rows;
   }
 
   // Get row by primary key
-  async getRowByPrimaryKey(tableName: string, primaryKey: Record<string, any>): Promise<any | null> {
+  async getRowByPrimaryKey(tableName: string, primaryKey: Record<string, any>, database: Pool | PoolConnection = this.getPool(), forUpdate = false): Promise<any | null> {
     const conditions = Object.keys(primaryKey).map(key => `${mysql.escapeId(key)} = ?`).join(' AND ');
     const values = Object.values(primaryKey);
     
-    const [rows] = await this.pool!.query<RowDataPacket[]>(
-      `SELECT * FROM ${mysql.escapeId(tableName)} WHERE ${conditions} LIMIT 1`,
+    const [rows] = await database.query<RowDataPacket[]>(
+      `SELECT * FROM ${mysql.escapeId(tableName)} WHERE ${conditions} LIMIT 1${forUpdate ? ' FOR UPDATE' : ''}`,
       values
     );
     
@@ -186,12 +186,12 @@ export class DatabaseManager {
   }
 
   // Insert row
-  async insertRow(tableName: string, data: Record<string, any>): Promise<any> {
+  async insertRow(tableName: string, data: Record<string, any>, database: Pool | PoolConnection = this.getPool()): Promise<any> {
     const columns = Object.keys(data);
     const placeholders = columns.map(() => '?').join(', ');
     const values = Object.values(data);
 
-    const [result] = await this.pool!.query(
+    const [result] = await database.query(
       `INSERT INTO ${mysql.escapeId(tableName)} (${columns.map(c => mysql.escapeId(c)).join(', ')}) 
        VALUES (${placeholders})`,
       values
@@ -201,13 +201,13 @@ export class DatabaseManager {
   }
 
   // Update row
-  async updateRow(tableName: string, primaryKey: Record<string, any>, data: Record<string, any>): Promise<any> {
+  async updateRow(tableName: string, primaryKey: Record<string, any>, data: Record<string, any>, database: Pool | PoolConnection = this.getPool()): Promise<any> {
     const setClauses = Object.keys(data).map(key => `${mysql.escapeId(key)} = ?`).join(', ');
     const whereClause = Object.keys(primaryKey).map(key => `${mysql.escapeId(key)} = ?`).join(' AND ');
     
     const values = [...Object.values(data), ...Object.values(primaryKey)];
 
-    const [result] = await this.pool!.query(
+    const [result] = await database.query(
       `UPDATE ${mysql.escapeId(tableName)} SET ${setClauses} WHERE ${whereClause}`,
       values
     );
@@ -216,11 +216,11 @@ export class DatabaseManager {
   }
 
   // Delete row
-  async deleteRow(tableName: string, primaryKey: Record<string, any>): Promise<any> {
+  async deleteRow(tableName: string, primaryKey: Record<string, any>, database: Pool | PoolConnection = this.getPool()): Promise<any> {
     const whereClause = Object.keys(primaryKey).map(key => `${mysql.escapeId(key)} = ?`).join(' AND ');
     const values = Object.values(primaryKey);
 
-    const [result] = await this.pool!.query(
+    const [result] = await database.query(
       `DELETE FROM ${mysql.escapeId(tableName)} WHERE ${whereClause}`,
       values
     );
@@ -335,34 +335,35 @@ export class DatabaseManager {
     }
   }
 
+  async latestChangeId(database: PoolConnection): Promise<string> {
+    const [rows] = await database.query<RowDataPacket[]>(
+      'SELECT CAST(COALESCE(MAX(id), 0) AS CHAR) AS id FROM _sync_changelog'
+    );
+    return rows[0].id;
+  }
+
   async markLatestRowChangeSynced(
     tableName: string,
     rowId: string | number | null | undefined,
-    operation?: 'INSERT' | 'UPDATE' | 'DELETE'
+    operation: 'INSERT' | 'UPDATE' | 'DELETE',
+    afterChangeId: string,
+    database: Pool | PoolConnection = this.getPool()
   ): Promise<void> {
     if (rowId === null || rowId === undefined || rowId === '') {
       return;
     }
 
-    const params: (string | number)[] = [tableName, String(rowId)];
-    let operationClause = '';
-
-    if (operation) {
-      operationClause = ' AND operation = ?';
-      params.push(operation);
-    }
-
-    await this.pool!.query(
+    await database.query(
       `UPDATE _sync_changelog SET synced = TRUE, sync_timestamp = NOW(6)
        WHERE id IN (
          SELECT id FROM (
            SELECT id FROM _sync_changelog
-           WHERE table_name = ? AND row_id = ? AND synced = FALSE${operationClause}
-           ORDER BY timestamp DESC
+           WHERE table_name = ? AND row_id = ? AND synced = FALSE AND operation = ? AND id > ?
+           ORDER BY id DESC
            LIMIT 1
          ) AS recent_change
        )`,
-      params
+      [tableName, String(rowId), operation, afterChangeId]
     );
   }
 
@@ -378,11 +379,11 @@ export class DatabaseManager {
   }
 
   // Get unsynced changes from changelog
-  async getUnsyncedChanges(tableName: string, limit: number = 100): Promise<any[]> {
-    const [rows] = await this.pool!.query<RowDataPacket[]>(
+  async getUnsyncedChanges(tableName: string, limit: number = 100, database: Pool | PoolConnection = this.getPool()): Promise<any[]> {
+    const [rows] = await database.query<RowDataPacket[]>(
       `SELECT * FROM _sync_changelog 
        WHERE table_name = ? AND synced = FALSE 
-       ORDER BY timestamp ASC 
+       ORDER BY id ASC
        LIMIT ?`,
       [tableName, limit]
     );
@@ -390,10 +391,10 @@ export class DatabaseManager {
   }
 
   // Mark changes as synced
-  async markChangesSynced(changeIds: number[]): Promise<void> {
+  async markChangesSynced(changeIds: number[], database: Pool | PoolConnection = this.getPool()): Promise<void> {
     if (changeIds.length === 0) return;
 
-    await this.pool!.query(
+    await database.query(
       `UPDATE _sync_changelog 
        SET synced = TRUE, sync_timestamp = NOW(6) 
        WHERE id IN (?)`,

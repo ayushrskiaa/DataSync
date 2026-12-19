@@ -21,7 +21,7 @@ A production-ready system that creates live 2-way data sync between Google Sheet
 ### Technical Highlights
 - ✅ **Polling-Based Sync** - Reliable change detection every 2s (works on free-tier databases)
 - ✅ **Fallback Strategy** - Graceful degradation when triggers unavailable
-- ✅ **Redis Caching** - Distributed locking and snapshot storage
+- ✅ **Durable MySQL checkpoints** - Resume both directions after a worker restart
 - ✅ **WebSocket** - Real-time dashboard updates via Socket.io
 - ✅ **Connection Pooling** - Optimized for free-tier MySQL limits
 - ✅ **Comprehensive Logging** - Winston logger with structured logs
@@ -71,10 +71,10 @@ A production-ready system that creates live 2-way data sync between Google Sheet
 
 **Google Sheets → MySQL:**
 1. Worker polls Google Sheets API every 2 seconds
-2. Compares current data with cached snapshot (Redis)
+2. Compares current data with the last committed MySQL checkpoint
 3. Detects inserts, updates, and deletes
 4. Applies changes to MySQL with conflict checking
-5. Updates cached snapshot
+5. Commits row changes and the checkpoint together, then writes generated keys back to the sheet
 6. WebSocket notifies frontend of changes
 
 **MySQL → Google Sheets:**
@@ -509,22 +509,7 @@ idleTimeout: 30000  // Release idle connections after 30s
 - Good for prototyping, may need refinement for production use
 
 ### 4. Snapshot-Based Change Detection
-**Decision**: Cache sheet snapshots in Redis, compare to detect changes
-
-**Why**:
-- Google Sheets API has no native change notifications
-- Polling with smart diffing minimizes API calls
-- Redis provides fast in-memory comparison
-- Distributed locking prevents race conditions
-
-**Implementation**:
-```javascript
-// Store snapshot
-await redis.set(`sheet_snapshot_${sheetId}`, JSON.stringify(data));
-
-// Next poll: compare
-const changes = detectChanges(cachedSnapshot, currentData);
-```
+Both workers compare current rows with durable MySQL snapshots. Sheets-to-MySQL commits writes and its checkpoint together. MySQL-to-Sheets persists its batch before delivery and reconciles by primary key on replay. See the [recovery test and benchmark](Backend/README.md#crash-recovery-and-benchmark).
 
 ### 5. Last-Write-Wins Conflict Resolution
 **Decision**: Simple timestamp-based resolution
@@ -658,15 +643,7 @@ if (!isAutoIncrement && !row[primaryKey]) {
 ### 6. Concurrent Access and Race Conditions
 
 #### Edge Case: Multiple Workers Modifying Same Row
-**Solution**: Distributed locking via Redis
-```typescript
-const lockKey = `lock:sync:${syncId}`;
-const lock = await redis.set(lockKey, 'locked', 'EX', 60, 'NX');
-if (!lock) {
-  // Another worker has lock, skip this cycle
-  return;
-}
-```
+The two workers share a MySQL advisory lock per database and table. The lock is scoped to the connection and releases if that worker loses its session.
 
 #### Edge Case: User Edits During Sync Operation
 **Handling**: Last-write-wins based on timestamps
@@ -983,7 +960,7 @@ REDIS_PORT=6379
 1. Check `_sync_changelog` table has entries (if triggers exist)
 2. Verify worker is running (check logs for "MySQL→Sheets worker started")
 3. Check Google Sheets API quota hasn't been exceeded
-4. Verify Redis is storing snapshots correctly
+4. Check the pending batch in MySQL’s `_sync_checkpoints` table
 
 ### "No active workers" Error
 
